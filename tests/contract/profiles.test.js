@@ -5,37 +5,53 @@
 import { describe, it, expect, beforeEach, afterAll } from 'vitest';
 import request from 'supertest';
 import app from '../../server/index.js';
-import db from '../../server/db.js';
+import { db } from './support.js';
 import { resetDb, closeDb, DEFAULT_PROFILE_ID } from './support.js';
 import { requireActiveProfile } from '../../server/services/profiles.js';
 
 beforeEach(resetDb);
 afterAll(closeDb);
 
+function makeHonoCtx() {
+  const store = new Map();
+  store.set('db', {
+    async one(sql, params = []) {
+      const { rows } = await db.raw(sql.replace(/\$(\d+)/g, '?'), params);
+      return rows[0] ?? null;
+    },
+  });
+  return {
+    get: (key) => store.get(key),
+    set: (key, value) => store.set(key, value),
+  };
+}
+
 // task 2.3 — supersedes the Phase 1 stub coverage: requireActiveProfile now
-// resolves req.profileId from settings.active_profile (budget-profiles
-// spec, "Server-Resolved Active Profile") instead of always calling next().
+// resolves profileId on Hono context from settings.active_profile
+// (budget-profiles spec, "Server-Resolved Active Profile") instead of always
+// calling next().
 describe('requireActiveProfile middleware', () => {
-  it('sets req.profileId from settings.active_profile and calls next()', async () => {
-    const req = {};
+  it('sets profileId from settings.active_profile and calls next()', async () => {
+    const c = makeHonoCtx();
     let called = false;
-    await requireActiveProfile(req, {}, () => {
+    await requireActiveProfile(c, async () => {
       called = true;
     });
     expect(called).toBe(true);
-    expect(req.profileId).toBe(DEFAULT_PROFILE_ID);
+    expect(c.get('profileId')).toBe(DEFAULT_PROFILE_ID);
   });
 
-  it('passes a 500 error to next() when active_profile is unset (should never happen post-migration)', async () => {
+  it('throws a 500 error when active_profile is unset (should never happen post-migration)', async () => {
     await db('settings').where({ key: 'active_profile' }).delete();
-    const req = {};
-    let receivedErr;
-    await requireActiveProfile(req, {}, (err) => {
-      receivedErr = err;
-    });
-    expect(receivedErr).toBeDefined();
-    expect(receivedErr.status).toBe(500);
-    expect(req.profileId).toBeUndefined();
+    const c = makeHonoCtx();
+    let called = false;
+    await expect(
+      requireActiveProfile(c, async () => {
+        called = true;
+      })
+    ).rejects.toMatchObject({ status: 500 });
+    expect(called).toBe(false);
+    expect(c.get('profileId')).toBeUndefined();
   });
 });
 

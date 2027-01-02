@@ -11,7 +11,7 @@
 import { describe, it, expect, beforeEach, afterAll } from 'vitest';
 import request from 'supertest';
 import app from '../../server/index.js';
-import db from '../../server/db.js';
+import { db } from './support.js';
 import { resetDb, closeDb, insertCategory, setActiveProfile, DEFAULT_PROFILE_ID } from './support.js';
 
 beforeEach(resetDb);

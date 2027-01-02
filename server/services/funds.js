@@ -1,11 +1,7 @@
 // Fund balance aggregation + the archive guard (design.md "Query Rewrites:
 // server/services/funds.js", "Decision: archiving a fund with a nonzero
 // balance is refused with 409 fund_has_balance"). A fund's balance is
-// SUM(deposits) - SUM(withdrawals) computed at read time — never a stored
-// column (savings-funds spec, "Derived Fund Balance"). Shared by
-// server/routes/funds.js and server/services/bootstrap.js so both call
-// sites stay in shape by construction.
-import db from '../db.js';
+// SUM(deposits) - SUM(withdrawals) computed at read time — never stored.
 import { conflict, notFound } from '../errors.js';
 
 export function serializeFund(row) {
@@ -31,18 +27,14 @@ export function serializeFundMovement(row) {
 }
 
 /**
- * Lists a profile's funds with their derived balance (design.md "Query
- * Rewrites"). LEFT JOIN so a fund with zero movements still yields a row
- * (balance 0). The `m.profile_id = f.profile_id` join predicate is
- * defense-in-depth — logically redundant given the composite FK, free on
- * the same index, and leak-proof even if a future migration relaxes it.
+ * Lists a profile's funds with their derived balance.
  *
- * @param {import('knex').Knex|import('knex').Knex.Transaction} executor
+ * @param {object} executor
  * @param {string} profileId
  * @param {{ includeArchived?: boolean }} [options]
  */
 export async function listFundsWithBalance(executor, profileId, { includeArchived = false } = {}) {
-  const { rows } = await executor.raw(
+  const rows = await executor.many(
     `SELECT f.id, f.name, f.archived, f.created_at,
             COALESCE(SUM(CASE WHEN m.type = 'deposit'    THEN m.amount ELSE 0 END), 0)
           - COALESCE(SUM(CASE WHEN m.type = 'withdrawal' THEN m.amount ELSE 0 END), 0) AS balance
@@ -50,8 +42,8 @@ export async function listFundsWithBalance(executor, profileId, { includeArchive
      LEFT JOIN fund_movements m
             ON m.fund_id    = f.id
            AND m.profile_id = f.profile_id
-     WHERE f.profile_id = ?
-       AND (? OR f.archived = FALSE)
+     WHERE f.profile_id = $1
+       AND ($2::boolean OR f.archived = FALSE)
      GROUP BY f.id, f.name, f.archived, f.created_at
      ORDER BY f.created_at ASC`,
     [profileId, includeArchived]
@@ -62,38 +54,39 @@ export async function listFundsWithBalance(executor, profileId, { includeArchive
 /**
  * Single-fund balance for the archive and insufficient-funds guards. MUST
  * be called with the same transaction/executor that already holds
- * `forUpdate()` on the `funds` row, so the read is locked-safe.
+ * `FOR UPDATE` on the `funds` row, so the read is locked-safe.
  *
- * @param {import('knex').Knex|import('knex').Knex.Transaction} executor
+ * @param {object} executor
  * @param {string} profileId
  * @param {string} fundId
  * @returns {Promise<number>}
  */
 export async function computeFundBalance(executor, profileId, fundId) {
-  const { rows } = await executor.raw(
+  const row = await executor.one(
     `SELECT COALESCE(SUM(CASE WHEN type = 'deposit'    THEN amount ELSE 0 END), 0)
           - COALESCE(SUM(CASE WHEN type = 'withdrawal' THEN amount ELSE 0 END), 0) AS balance
-     FROM fund_movements WHERE profile_id = ? AND fund_id = ?`,
+     FROM fund_movements
+     WHERE profile_id = $1 AND fund_id = $2`,
     [profileId, fundId]
   );
-  return Number(rows[0].balance);
+  return Number(row.balance);
 }
 
 /**
- * Archives fund `id` inside one transaction, modeled on
- * `archiveProfile` (server/services/profiles.js). `forUpdate()` on the fund
- * row is what serializes this check against a concurrent movement insert,
- * which takes the SAME row lock — a SUM cannot be locked, the fund row it
- * sums over can (design.md "Decision: archiving a fund with a nonzero
- * balance is refused with 409 fund_has_balance").
+ * Archives fund `id` inside one transaction, taking `FOR UPDATE` on the
+ * fund row to serialize against concurrent movement inserts.
  *
+ * @param {object} db
  * @param {string} profileId
  * @param {string} id
  * @returns {Promise<void>}
  */
-export async function archiveFund(profileId, id) {
+export async function archiveFund(db, profileId, id) {
   await db.transaction(async (trx) => {
-    const fund = await trx('funds').where({ id, profile_id: profileId }).forUpdate().first();
+    const fund = await trx.one(
+      'SELECT * FROM funds WHERE id = $1 AND profile_id = $2 FOR UPDATE',
+      [id, profileId]
+    );
     if (!fund) throw notFound(`Fund ${id} not found`);
 
     const balance = await computeFundBalance(trx, profileId, id);
@@ -103,6 +96,6 @@ export async function archiveFund(profileId, id) {
         'fund_has_balance'
       );
     }
-    await trx('funds').where({ id, profile_id: profileId }).update({ archived: true });
+    await trx.query('UPDATE funds SET archived = TRUE WHERE id = $1 AND profile_id = $2', [id, profileId]);
   });
 }

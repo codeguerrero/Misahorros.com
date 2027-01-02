@@ -1,207 +1,204 @@
 // GET/POST /api/funds, PATCH/DELETE /api/funds/{id}, GET/POST
-// /api/funds/{id}/movements (design.md "API Contract", savings-funds spec
-// "Fund Entity", "Fund Movements", "Derived Fund Balance"). Every handler
-// is scoped to `req.profileId`, resolved upstream by `requireActiveProfile`.
-import { Router } from 'express';
-import db from '../db.js';
-import { asyncHandler } from '../asyncHandler.js';
+// /api/funds/{id}/movements.
+import { Hono } from 'hono';
 import { badRequest, conflict, notFound } from '../errors.js';
-import { generateId } from '../utils.js';
+import { generateId, readJsonBody } from '../utils.js';
 import { materializeMonth, monthKeyFromDate, startOfDayInTz } from '../services/months.js';
 import { archiveFund, computeFundBalance, listFundsWithBalance, serializeFund, serializeFundMovement } from '../services/funds.js';
 
-const router = Router();
+const router = new Hono();
 
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MOVEMENT_TYPES = ['deposit', 'withdrawal'];
 const DEFAULT_MOVEMENTS_LIMIT = 50;
 const MAX_MOVEMENTS_LIMIT = 200;
 
-// A bare "YYYY-MM-DD" (from the `<input type="date">` on the movement form)
-// is parsed as midnight in the app's timezone, not UTC — mirrors
-// server/routes/transactions.js:parseDate exactly (Bug Fix B).
-function parseMovementDate(date) {
+function parseMovementDate(date, tz) {
   if (!date) return new Date();
-  const d = DATE_ONLY_RE.test(date) ? startOfDayInTz(date) : new Date(date);
+  const d = DATE_ONLY_RE.test(date) ? startOfDayInTz(date, tz) : new Date(date);
   if (Number.isNaN(d.getTime())) {
     throw badRequest('date is invalid', 'date');
   }
   return d;
 }
 
-// Case-insensitive, btrim-insensitive duplicate check among LIVE funds of
-// the SAME profile only — mirrors `funds_live_name_unique` (design.md
-// "Target Schema"), so an archived name never blocks a new fund with the
-// same name, and two profiles may each have a fund of the same name.
 async function findDuplicateLiveName(executor, profileId, name, excludeId) {
-  let query = executor('funds')
-    .where({ profile_id: profileId, archived: false })
-    .whereRaw('lower(btrim(name)) = lower(btrim(?))', [name]);
-  if (excludeId) query = query.whereNot({ id: excludeId });
-  return query.first();
+  if (excludeId) {
+    return executor.one(
+      `SELECT id FROM funds
+       WHERE profile_id = $1
+         AND archived = FALSE
+         AND lower(btrim(name)) = lower(btrim($2))
+         AND id <> $3
+       LIMIT 1`,
+      [profileId, name, excludeId]
+    );
+  }
+  return executor.one(
+    `SELECT id FROM funds
+     WHERE profile_id = $1
+       AND archived = FALSE
+       AND lower(btrim(name)) = lower(btrim($2))
+     LIMIT 1`,
+    [profileId, name]
+  );
 }
 
-router.get(
-  '/',
-  asyncHandler(async (req, res) => {
-    const includeArchived = req.query.includeArchived === '1';
-    const funds = await listFundsWithBalance(db, req.profileId, { includeArchived });
-    res.json(funds);
-  })
-);
+router.get('/', async (c) => {
+  const db = c.get('db');
+  const profileId = c.get('profileId');
+  const includeArchived = c.req.query('includeArchived') === '1';
+  const funds = await listFundsWithBalance(db, profileId, { includeArchived });
+  return c.json(funds);
+});
 
-router.post(
-  '/',
-  asyncHandler(async (req, res) => {
-    const { id, name } = req.body || {};
-    if (!name || !String(name).trim()) {
-      throw badRequest('name is required', 'name');
+router.post('/', async (c) => {
+  const db = c.get('db');
+  const profileId = c.get('profileId');
+  const { id, name } = await readJsonBody(c);
+  if (!name || !String(name).trim()) {
+    throw badRequest('name is required', 'name');
+  }
+  const trimmedName = String(name).trim();
+  const fundId = id || generateId('fnd');
+
+  const duplicate = await findDuplicateLiveName(db, profileId, trimmedName);
+  if (duplicate) {
+    throw conflict(`A live fund named "${trimmedName}" already exists`, 'duplicate_name');
+  }
+
+  const row = await db.one(
+    `INSERT INTO funds (id, profile_id, name, archived)
+     VALUES ($1, $2, $3, FALSE)
+     RETURNING *`,
+    [fundId, profileId, trimmedName]
+  );
+
+  return c.json(serializeFund({ ...row, balance: 0 }), 201);
+});
+
+router.patch('/:id', async (c) => {
+  const db = c.get('db');
+  const profileId = c.get('profileId');
+  const id = c.req.param('id');
+  const { name } = await readJsonBody(c);
+
+  const existing = await db.one('SELECT * FROM funds WHERE id = $1 AND profile_id = $2', [id, profileId]);
+  if (!existing) throw notFound(`Fund ${id} not found`);
+
+  if (name === undefined) {
+    const balance = await computeFundBalance(db, profileId, id);
+    return c.json(serializeFund({ ...existing, balance }));
+  }
+
+  if (!String(name).trim()) throw badRequest('name cannot be blank', 'name');
+  const trimmedName = String(name).trim();
+
+  const duplicate = await findDuplicateLiveName(db, profileId, trimmedName, id);
+  if (duplicate) {
+    throw conflict(`A live fund named "${trimmedName}" already exists`, 'duplicate_name');
+  }
+
+  const updated = await db.one(
+    'UPDATE funds SET name = $1 WHERE id = $2 AND profile_id = $3 RETURNING *',
+    [trimmedName, id, profileId]
+  );
+  const balance = await computeFundBalance(db, profileId, id);
+  return c.json(serializeFund({ ...updated, balance }));
+});
+
+router.delete('/:id', async (c) => {
+  const db = c.get('db');
+  const profileId = c.get('profileId');
+  await archiveFund(db, profileId, c.req.param('id'));
+  return c.body(null, 204);
+});
+
+router.get('/:id/movements', async (c) => {
+  const db = c.get('db');
+  const profileId = c.get('profileId');
+  const id = c.req.param('id');
+
+  const fund = await db.one('SELECT id FROM funds WHERE id = $1 AND profile_id = $2', [id, profileId]);
+  if (!fund) throw notFound(`Fund ${id} not found`);
+
+  let limit = DEFAULT_MOVEMENTS_LIMIT;
+  const rawLimit = c.req.query('limit');
+  if (rawLimit !== undefined) {
+    const parsed = Number(rawLimit);
+    if (!Number.isNaN(parsed) && parsed > 0) {
+      limit = Math.min(Math.trunc(parsed), MAX_MOVEMENTS_LIMIT);
     }
-    const trimmedName = String(name).trim();
-    const fundId = id || generateId('fnd');
+  }
 
-    const duplicate = await findDuplicateLiveName(db, req.profileId, trimmedName);
-    if (duplicate) {
-      throw conflict(`A live fund named "${trimmedName}" already exists`, 'duplicate_name');
-    }
+  const rows = await db.many(
+    `SELECT * FROM fund_movements
+     WHERE profile_id = $1 AND fund_id = $2
+     ORDER BY date DESC, id DESC
+     LIMIT $3`,
+    [profileId, id, limit]
+  );
 
-    const [row] = await db('funds')
-      .insert({ id: fundId, profile_id: req.profileId, name: trimmedName, archived: false })
-      .returning('*');
+  return c.json(rows.map(serializeFundMovement));
+});
 
-    res.status(201).json(serializeFund({ ...row, balance: 0 }));
-  })
-);
+router.post('/:id/movements', async (c) => {
+  const db = c.get('db');
+  const profileId = c.get('profileId');
+  const appTz = c.get('appTz');
+  const id = c.req.param('id');
+  const { id: movementId, type, amount, note, date } = await readJsonBody(c);
 
-router.patch(
-  '/:id',
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { name } = req.body || {};
+  if (!MOVEMENT_TYPES.includes(type)) {
+    throw badRequest(`type must be one of: ${MOVEMENT_TYPES.join(', ')}`, 'type');
+  }
+  if (amount === undefined || amount === null || Number.isNaN(Number(amount)) || Number(amount) <= 0) {
+    throw badRequest('amount must be a positive number', 'amount');
+  }
 
-    // Scoped by profile_id so a foreign id — one that exists but belongs to
-    // another profile — returns 404 exactly like an unknown id (budget-api
-    // spec, "Referencing a fund from another profile returns 404").
-    const existing = await db('funds').where({ id, profile_id: req.profileId }).first();
-    if (!existing) throw notFound(`Fund ${id} not found`);
+  const movementDate = parseMovementDate(date, appTz);
+  const monthKey = monthKeyFromDate(movementDate, appTz);
 
-    if (name === undefined) {
-      const balance = await computeFundBalance(db, req.profileId, id);
-      return res.json(serializeFund({ ...existing, balance }));
-    }
-
-    if (!String(name).trim()) throw badRequest('name cannot be blank', 'name');
-    const trimmedName = String(name).trim();
-
-    const duplicate = await findDuplicateLiveName(db, req.profileId, trimmedName, id);
-    if (duplicate) {
-      throw conflict(`A live fund named "${trimmedName}" already exists`, 'duplicate_name');
-    }
-
-    const [updated] = await db('funds').where({ id, profile_id: req.profileId }).update({ name: trimmedName }).returning('*');
-    const balance = await computeFundBalance(db, req.profileId, id);
-    res.json(serializeFund({ ...updated, balance }));
-  })
-);
-
-router.delete(
-  '/:id',
-  asyncHandler(async (req, res) => {
-    await archiveFund(req.profileId, req.params.id);
-    res.status(204).end();
-  })
-);
-
-router.get(
-  '/:id/movements',
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-
-    const fund = await db('funds').where({ id, profile_id: req.profileId }).first();
+  const result = await db.transaction(async (trx) => {
+    const fund = await trx.one(
+      'SELECT * FROM funds WHERE id = $1 AND profile_id = $2 FOR UPDATE',
+      [id, profileId]
+    );
     if (!fund) throw notFound(`Fund ${id} not found`);
+    if (fund.archived) {
+      throw conflict('Este fondo está archivado y no acepta nuevos movimientos.', 'fund_archived');
+    }
 
-    let limit = DEFAULT_MOVEMENTS_LIMIT;
-    if (req.query.limit !== undefined) {
-      const parsed = Number(req.query.limit);
-      if (!Number.isNaN(parsed) && parsed > 0) {
-        limit = Math.min(Math.trunc(parsed), MAX_MOVEMENTS_LIMIT);
+    if (type === 'withdrawal') {
+      const balance = await computeFundBalance(trx, profileId, id);
+      if (balance < Number(amount)) {
+        throw conflict(`Saldo insuficiente (${balance}) para retirar ${amount}.`, 'insufficient_funds');
       }
     }
 
-    const rows = await db('fund_movements')
-      .where({ profile_id: req.profileId, fund_id: id })
-      .orderBy([
-        { column: 'date', order: 'desc' },
-        { column: 'id', order: 'desc' },
-      ])
-      .limit(limit);
+    await materializeMonth(trx, profileId, monthKey);
 
-    res.json(rows.map(serializeFundMovement));
-  })
-);
+    const inserted = await trx.one(
+      `INSERT INTO fund_movements (id, profile_id, fund_id, month_key, type, amount, note, date)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING *`,
+      [
+        movementId || generateId('fmv'),
+        profileId,
+        id,
+        monthKey,
+        type,
+        Number(amount),
+        note ? String(note).trim() : '',
+        movementDate,
+      ]
+    );
 
-// One movement endpoint, not /deposit + /withdraw: the sequence is
-// byte-identical for both types (design.md "One movement endpoint, not
-// /deposit + /withdraw"). An invalid `type` is a loud 400.
-router.post(
-  '/:id/movements',
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { id: movementId, type, amount, note, date } = req.body || {};
+    const balance = await computeFundBalance(trx, profileId, id);
+    return { movement: inserted, balance };
+  });
 
-    if (!MOVEMENT_TYPES.includes(type)) {
-      throw badRequest(`type must be one of: ${MOVEMENT_TYPES.join(', ')}`, 'type');
-    }
-    if (amount === undefined || amount === null || Number.isNaN(Number(amount)) || Number(amount) <= 0) {
-      throw badRequest('amount must be a positive number', 'amount');
-    }
-
-    const movementDate = parseMovementDate(date);
-    // `month_key` is ALWAYS derived server-side from the movement's own
-    // `date` — never trusted from the client (Bug Fix B, savings-funds
-    // spec "Fund Movements").
-    const monthKey = monthKeyFromDate(movementDate);
-
-    const result = await db.transaction(async (trx) => {
-      // `forUpdate()` serializes this write against a concurrent archive
-      // (archiveFund takes the SAME lock) — design.md "Decision: archiving
-      // a fund with a nonzero balance is refused with 409 fund_has_balance".
-      const fund = await trx('funds').where({ id, profile_id: req.profileId }).forUpdate().first();
-      if (!fund) throw notFound(`Fund ${id} not found`);
-      if (fund.archived) {
-        throw conflict('Este fondo está archivado y no acepta nuevos movimientos.', 'fund_archived');
-      }
-
-      if (type === 'withdrawal') {
-        const balance = await computeFundBalance(trx, req.profileId, id);
-        if (balance < Number(amount)) {
-          throw conflict(`Saldo insuficiente (${balance}) para retirar ${amount}.`, 'insufficient_funds');
-        }
-      }
-
-      // REQUIRED — the composite FK to months(profile_id, month_key)
-      // rejects the insert otherwise.
-      await materializeMonth(trx, req.profileId, monthKey);
-
-      const [inserted] = await trx('fund_movements')
-        .insert({
-          id: movementId || generateId('fmv'),
-          profile_id: req.profileId,
-          fund_id: id,
-          month_key: monthKey,
-          type,
-          amount: Number(amount),
-          note: note ? String(note).trim() : '',
-          date: movementDate,
-        })
-        .returning('*');
-
-      const balance = await computeFundBalance(trx, req.profileId, id);
-      return { movement: inserted, balance };
-    });
-
-    res.status(201).json({ movement: serializeFundMovement(result.movement), balance: result.balance });
-  })
-);
+  return c.json({ movement: serializeFundMovement(result.movement), balance: result.balance }, 201);
+});
 
 export default router;

@@ -1,59 +1,52 @@
-// GET/PUT /api/settings — key/value settings table (design.md DDL:
-// 'currency' | 'active_month' | 'active_profile' | 'legacy_import_at'). PUT
-// never touches the `months` table, so it can never materialize a month.
-import { Router } from 'express';
-import db from '../db.js';
-import { asyncHandler } from '../asyncHandler.js';
+// GET/PUT /api/settings — key/value settings table. PUT never touches the
+// `months` table, so it can never materialize a month.
+import { Hono } from 'hono';
 import { badRequest } from '../errors.js';
+import { readJsonBody } from '../utils.js';
 import { SETTINGS_KEYS, mapSettingsRows } from '../services/settings.js';
 
-const router = Router();
+const router = new Hono();
 
-async function readSettings(executor = db) {
-  const rows = await executor('settings').whereIn('key', SETTINGS_KEYS);
+async function readSettings(executor) {
+  const rows = await executor.many('SELECT key, value FROM settings WHERE key = ANY($1)', [SETTINGS_KEYS]);
   return mapSettingsRows(rows);
 }
 
-router.get(
-  '/',
-  asyncHandler(async (req, res) => {
-    res.json(await readSettings());
-  })
-);
+router.get('/', async (c) => {
+  const db = c.get('db');
+  return c.json(await readSettings(db));
+});
 
-router.put(
-  '/',
-  asyncHandler(async (req, res) => {
-    const { currency, activeMonth, activeProfile } = req.body || {};
+router.put('/', async (c) => {
+  const db = c.get('db');
+  const { currency, activeMonth, activeProfile } = await readJsonBody(c);
 
-    // Switching the active profile is never a plain settings write — it
-    // needs FK validation and a full-payload response, so it gets its own
-    // endpoint (budget-api spec: "PUT /api/settings rejects an active
-    // profile field"; design.md "One write path, one place to get it
-    // right"). Reject the whole request rather than silently dropping the
-    // field, so a caller cannot mistake a partial write for a full one.
-    if (activeProfile !== undefined) {
-      throw badRequest('activeProfile cannot be set via PUT /api/settings; use PUT /api/profiles/active', 'activeProfile');
-    }
+  if (activeProfile !== undefined) {
+    throw badRequest('activeProfile cannot be set via PUT /api/settings; use PUT /api/profiles/active', 'activeProfile');
+  }
 
-    const updates = [];
-    if (currency !== undefined) {
-      updates.push({ key: 'currency', value: String(currency) });
-    }
-    if (activeMonth !== undefined) {
-      updates.push({ key: 'active_month', value: activeMonth === null ? null : String(activeMonth) });
-    }
+  const updates = [];
+  if (currency !== undefined) {
+    updates.push({ key: 'currency', value: String(currency) });
+  }
+  if (activeMonth !== undefined) {
+    updates.push({ key: 'active_month', value: activeMonth === null ? null : String(activeMonth) });
+  }
 
-    if (updates.length) {
-      await db.transaction(async (trx) => {
-        for (const row of updates) {
-          await trx('settings').insert(row).onConflict('key').merge();
-        }
-      });
-    }
+  if (updates.length) {
+    await db.transaction(async (trx) => {
+      for (const row of updates) {
+        await trx.query(
+          `INSERT INTO settings (key, value)
+           VALUES ($1, $2)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+          [row.key, row.value]
+        );
+      }
+    });
+  }
 
-    res.json(await readSettings());
-  })
-);
+  return c.json(await readSettings(db));
+});
 
 export default router;

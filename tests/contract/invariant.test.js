@@ -9,7 +9,7 @@
 // fund balance would plausibly use, so the invariant was documented but not
 // enforceable for this entity.
 import { describe, it, expect, afterAll } from 'vitest';
-import db from '../../server/db.js';
+import { db } from './support.js';
 import { closeDb } from './support.js';
 
 afterAll(closeDb);

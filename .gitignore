@@ -6,3 +6,5 @@ dist/
 .atl/
 backups/*.sql
 backups/*.dump
+.neon
+.cloudflare/

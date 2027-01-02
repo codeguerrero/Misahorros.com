@@ -1,122 +1,121 @@
-// GET/POST/PATCH/DELETE /api/profiles (design.md "API Contract Changes",
-// budget-api spec "Profile Management Endpoints"). `PUT /api/profiles/active`
-// is added in Phase 4 alongside bootstrap/settings integration.
-import { Router } from 'express';
-import db from '../db.js';
-import { asyncHandler } from '../asyncHandler.js';
+// GET/POST/PATCH/DELETE /api/profiles + PUT /api/profiles/active.
+import { Hono } from 'hono';
 import { badRequest, conflict, notFound } from '../errors.js';
-import { generateId } from '../utils.js';
+import { generateId, readJsonBody } from '../utils.js';
 import { archiveProfile, serializeProfile } from '../services/profiles.js';
 import { buildBootstrapPayload } from '../services/bootstrap.js';
 
-const router = Router();
+const router = new Hono();
 
-// Case-insensitive, btrim-insensitive duplicate check among LIVE profiles
-// only — mirrors the DB's own `budget_profiles_live_name_unique` partial
-// index (design.md "Target Schema"), so an archived name never blocks a
-// new profile with the same name.
 async function findDuplicateLiveName(executor, name, excludeId) {
-  let query = executor('budget_profiles')
-    .where({ archived: false })
-    .whereRaw('lower(btrim(name)) = lower(btrim(?))', [name]);
-  if (excludeId) query = query.whereNot({ id: excludeId });
-  return query.first();
+  if (excludeId) {
+    return executor.one(
+      `SELECT id FROM budget_profiles
+       WHERE archived = FALSE
+         AND lower(btrim(name)) = lower(btrim($1))
+         AND id <> $2
+       LIMIT 1`,
+      [name, excludeId]
+    );
+  }
+  return executor.one(
+    `SELECT id FROM budget_profiles
+     WHERE archived = FALSE
+       AND lower(btrim(name)) = lower(btrim($1))
+     LIMIT 1`,
+    [name]
+  );
 }
 
-router.get(
-  '/',
-  asyncHandler(async (req, res) => {
-    const includeArchived = req.query.includeArchived === '1';
-    let query = db('budget_profiles');
-    if (!includeArchived) query = query.where({ archived: false });
-    const rows = await query.orderBy([
-      { column: 'archived', order: 'asc' },
-      { column: 'created_at', order: 'asc' },
-    ]);
-    res.json(rows.map(serializeProfile));
-  })
-);
+router.get('/', async (c) => {
+  const db = c.get('db');
+  const includeArchived = c.req.query('includeArchived') === '1';
+  const rows = includeArchived
+    ? await db.many('SELECT * FROM budget_profiles ORDER BY archived ASC, created_at ASC')
+    : await db.many('SELECT * FROM budget_profiles WHERE archived = FALSE ORDER BY archived ASC, created_at ASC');
+  return c.json(rows.map(serializeProfile));
+});
 
-router.post(
-  '/',
-  asyncHandler(async (req, res) => {
-    const { id, name } = req.body || {};
-    if (!name || !String(name).trim()) {
-      throw badRequest('name is required', 'name');
-    }
-    const trimmedName = String(name).trim();
-    const profileId = id || generateId('prof');
+router.post('/', async (c) => {
+  const db = c.get('db');
+  const { id, name } = await readJsonBody(c);
+  if (!name || !String(name).trim()) {
+    throw badRequest('name is required', 'name');
+  }
+  const trimmedName = String(name).trim();
+  const profileId = id || generateId('prof');
 
-    const duplicate = await findDuplicateLiveName(db, trimmedName);
-    if (duplicate) {
-      throw conflict(`A live profile named "${trimmedName}" already exists`, 'duplicate_name');
-    }
+  const duplicate = await findDuplicateLiveName(db, trimmedName);
+  if (duplicate) {
+    throw conflict(`A live profile named "${trimmedName}" already exists`, 'duplicate_name');
+  }
 
-    const [row] = await db('budget_profiles').insert({ id: profileId, name: trimmedName }).returning('*');
-    res.status(201).json(serializeProfile(row));
-  })
-);
+  const row = await db.one(
+    'INSERT INTO budget_profiles (id, name) VALUES ($1, $2) RETURNING *',
+    [profileId, trimmedName]
+  );
+  return c.json(serializeProfile(row), 201);
+});
 
-router.patch(
-  '/:id',
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { name } = req.body || {};
+// Registered before /:id so `/active` matches literally.
+router.put('/active', async (c) => {
+  const db = c.get('db');
+  const { profileId } = await readJsonBody(c);
+  if (!profileId || typeof profileId !== 'string') {
+    throw badRequest('profileId is required', 'profileId');
+  }
 
-    const existing = await db('budget_profiles').where({ id }).first();
-    if (!existing) throw notFound(`Profile ${id} not found`);
-
-    if (name === undefined) {
-      return res.json(serializeProfile(existing));
+  const payload = await db.transaction(async (trx) => {
+    const profile = await trx.one('SELECT * FROM budget_profiles WHERE id = $1', [profileId]);
+    if (!profile) throw notFound(`Profile ${profileId} not found`);
+    if (profile.archived) {
+      throw conflict('Cannot switch to an archived profile.', 'profile_archived');
     }
 
-    if (!String(name).trim()) throw badRequest('name cannot be blank', 'name');
-    const trimmedName = String(name).trim();
+    await trx.query(
+      `INSERT INTO settings (key, value)
+       VALUES ('active_profile', $1)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [profileId]
+    );
 
-    const duplicate = await findDuplicateLiveName(db, trimmedName, id);
-    if (duplicate) {
-      throw conflict(`A live profile named "${trimmedName}" already exists`, 'duplicate_name');
-    }
+    return buildBootstrapPayload(trx, { profileId });
+  });
 
-    const [updated] = await db('budget_profiles').where({ id }).update({ name: trimmedName }).returning('*');
-    res.json(serializeProfile(updated));
-  })
-);
+  return c.json(payload);
+});
 
-router.delete(
-  '/:id',
-  asyncHandler(async (req, res) => {
-    await archiveProfile(req.params.id);
-    res.status(204).end();
-  })
-);
+router.patch('/:id', async (c) => {
+  const db = c.get('db');
+  const id = c.req.param('id');
+  const { name } = await readJsonBody(c);
 
-// budget-api spec: "Profile Management Endpoints" — the write (UPSERT
-// settings.active_profile) and the read (the new bootstrap payload) happen
-// in one transaction, so the response can never describe a profile other
-// than the one just activated (design.md "Sequence: Switching Profile").
-router.put(
-  '/active',
-  asyncHandler(async (req, res) => {
-    const { profileId } = req.body || {};
-    if (!profileId || typeof profileId !== 'string') {
-      throw badRequest('profileId is required', 'profileId');
-    }
+  const existing = await db.one('SELECT * FROM budget_profiles WHERE id = $1', [id]);
+  if (!existing) throw notFound(`Profile ${id} not found`);
 
-    const payload = await db.transaction(async (trx) => {
-      const profile = await trx('budget_profiles').where({ id: profileId }).first();
-      if (!profile) throw notFound(`Profile ${profileId} not found`);
-      if (profile.archived) {
-        throw conflict('Cannot switch to an archived profile.', 'profile_archived');
-      }
+  if (name === undefined) {
+    return c.json(serializeProfile(existing));
+  }
 
-      await trx('settings').insert({ key: 'active_profile', value: profileId }).onConflict('key').merge();
+  if (!String(name).trim()) throw badRequest('name cannot be blank', 'name');
+  const trimmedName = String(name).trim();
 
-      return buildBootstrapPayload(trx, { profileId });
-    });
+  const duplicate = await findDuplicateLiveName(db, trimmedName, id);
+  if (duplicate) {
+    throw conflict(`A live profile named "${trimmedName}" already exists`, 'duplicate_name');
+  }
 
-    res.json(payload);
-  })
-);
+  const updated = await db.one(
+    'UPDATE budget_profiles SET name = $1 WHERE id = $2 RETURNING *',
+    [trimmedName, id]
+  );
+  return c.json(serializeProfile(updated));
+});
+
+router.delete('/:id', async (c) => {
+  const db = c.get('db');
+  await archiveProfile(db, c.req.param('id'));
+  return c.body(null, 204);
+});
 
 export default router;

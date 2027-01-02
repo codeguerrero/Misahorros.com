@@ -1,10 +1,5 @@
 // Builds the shared "full bootstrap payload" shape returned by both
-// GET /api/bootstrap (server/routes/index.js) and PUT /api/profiles/active
-// (server/routes/profiles.js, design.md "PUT /api/profiles/active returns
-// the same shape as GET /api/bootstrap deliberately: the switch is one
-// round trip, and the client cannot render a half-swapped state"). One
-// builder, one place to keep both call sites in sync.
-import db from '../db.js';
+// GET /api/bootstrap and PUT /api/profiles/active.
 import { SETTINGS_KEYS, mapSettingsRows } from './settings.js';
 import { getMonthPayload } from './months.js';
 import { serializeProfile } from './profiles.js';
@@ -22,34 +17,35 @@ function serializeCategory(row) {
 }
 
 /**
- * @param {import('knex').Knex|import('knex').Knex.Transaction} [executor] defaults to the shared db instance
+ * @param {object} executor
  * @param {object} [options]
- * @param {string} [options.profileId] overrides the profile read from `settings.active_profile`
- *   (used by `PUT /api/profiles/active`, which writes the new value in the
- *   same transaction it reads it back from)
- * @param {string} [options.monthKey] overrides the month read from `settings.active_month`
+ * @param {string} [options.profileId]
+ * @param {string} [options.monthKey]
  */
-export async function buildBootstrapPayload(executor = db, { profileId, monthKey } = {}) {
-  const settingsRows = await executor('settings').whereIn('key', SETTINGS_KEYS);
+export async function buildBootstrapPayload(executor, { profileId, monthKey } = {}) {
+  const settingsRows = await executor.many(
+    'SELECT key, value FROM settings WHERE key = ANY($1)',
+    [SETTINGS_KEYS]
+  );
   const settings = mapSettingsRows(settingsRows);
   const activeProfileId = profileId || settings.activeProfile;
 
-  // `funds` joins the existing Promise.all, so bootstrap gains no round
-  // trip (design.md "Decision: funds (with balance) ship in
-  // buildBootstrapPayload"). Because this is the shared builder, both
-  // GET /api/bootstrap and PUT /api/profiles/active gain `funds` from this
-  // one edit.
-  const [categoryRows, profileRows, funds] = await Promise.all([
-    activeProfileId
-      ? executor('categories').where({ profile_id: activeProfileId }).orderBy('created_at', 'asc')
-      : Promise.resolve([]),
-    executor('budget_profiles').where({ archived: false }).orderBy('created_at', 'asc'),
-    activeProfileId ? listFundsWithBalance(executor, activeProfileId) : Promise.resolve([]),
-  ]);
+  const categoryRows = activeProfileId
+    ? await executor.many(
+        'SELECT * FROM categories WHERE profile_id = $1 ORDER BY created_at ASC',
+        [activeProfileId]
+      )
+    : [];
+  const profileRows = await executor.many(
+    'SELECT * FROM budget_profiles WHERE archived = FALSE ORDER BY created_at ASC'
+  );
+  const funds = activeProfileId ? await listFundsWithBalance(executor, activeProfileId) : [];
 
   const effectiveMonthKey = monthKey || settings.activeMonth;
   const month =
-    effectiveMonthKey && activeProfileId ? await getMonthPayload(activeProfileId, effectiveMonthKey, executor) : null;
+    effectiveMonthKey && activeProfileId
+      ? await getMonthPayload(activeProfileId, effectiveMonthKey, executor)
+      : null;
 
   return {
     settings,

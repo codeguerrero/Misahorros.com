@@ -4,7 +4,7 @@
 // `002` — rather than through the HTTP layer, because the routes are not
 // profile-aware yet at this point in the phased rollout (Phase 3/4).
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import db from '../../server/db.js';
+import { db } from './support.js';
 import { closeDb } from './support.js';
 
 const DEFAULT_PROFILE_ID = 'prof_default';

@@ -1,17 +1,11 @@
 // POST/PUT/DELETE /api/transactions. `month_key` is ALWAYS computed
-// server-side from the transaction's own `date` via `monthKeyFromDate` —
-// never trusted from the client or any "active month" concept (Bug Fix B).
-// Every handler is scoped to `req.profileId`, resolved upstream by
-// `requireActiveProfile`.
-import { Router } from 'express';
-import db from '../db.js';
-import { asyncHandler } from '../asyncHandler.js';
+// server-side from the transaction's own `date` via `monthKeyFromDate`.
+import { Hono } from 'hono';
 import { badRequest, notFound } from '../errors.js';
-import { generateId } from '../utils.js';
+import { generateId, readJsonBody } from '../utils.js';
 import { materializeMonth, monthKeyFromDate, startOfDayInTz } from '../services/months.js';
 
-const router = Router();
-
+const router = new Hono();
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function serializeTransaction(row) {
@@ -25,118 +19,120 @@ function serializeTransaction(row) {
   };
 }
 
-// A bare "YYYY-MM-DD" (from the `<input type="date">` on the expense form)
-// is parsed as midnight in the app's timezone, not UTC — otherwise it drifts
-// to the previous day once read back under a UTC-behind timezone.
-function parseDate(date) {
+function parseDate(date, tz) {
   if (!date) return new Date();
-  const d = DATE_ONLY_RE.test(date) ? startOfDayInTz(date) : new Date(date);
+  const d = DATE_ONLY_RE.test(date) ? startOfDayInTz(date, tz) : new Date(date);
   if (Number.isNaN(d.getTime())) {
     throw badRequest('date is invalid', 'date');
   }
   return d;
 }
 
-router.post(
-  '/',
-  asyncHandler(async (req, res) => {
-    const { id, categoryId, amount, note, date } = req.body || {};
+router.post('/', async (c) => {
+  const db = c.get('db');
+  const profileId = c.get('profileId');
+  const appTz = c.get('appTz');
+  const { id, categoryId, amount, note, date } = await readJsonBody(c);
 
-    if (amount === undefined || amount === null || Number.isNaN(Number(amount))) {
-      throw badRequest('amount is required', 'amount');
-    }
-    if (Number(amount) < 0) {
-      throw badRequest('amount must not be negative', 'amount');
-    }
-    if (!categoryId) {
-      throw badRequest('categoryId is required', 'categoryId');
-    }
+  if (amount === undefined || amount === null || Number.isNaN(Number(amount))) {
+    throw badRequest('amount is required', 'amount');
+  }
+  if (Number(amount) < 0) {
+    throw badRequest('amount must not be negative', 'amount');
+  }
+  if (!categoryId) {
+    throw badRequest('categoryId is required', 'categoryId');
+  }
 
-    const txnDate = parseDate(date);
-    const monthKey = monthKeyFromDate(txnDate);
-    const txnId = id || generateId('txn');
+  const txnDate = parseDate(date, appTz);
+  const monthKey = monthKeyFromDate(txnDate, appTz);
+  const txnId = id || generateId('txn');
 
-    const row = await db.transaction(async (trx) => {
-      // Scoped lookup: a categoryId belonging to another profile is
-      // indistinguishable from an unknown one (budget-api spec,
-      // "Referencing a category from another profile").
-      const category = await trx('categories').where({ id: categoryId, profile_id: req.profileId }).first();
+  const row = await db.transaction(async (trx) => {
+    const category = await trx.one(
+      'SELECT id FROM categories WHERE id = $1 AND profile_id = $2',
+      [categoryId, profileId]
+    );
+    if (!category) throw badRequest(`Unknown category: ${categoryId}`, 'categoryId');
+
+    await materializeMonth(trx, profileId, monthKey);
+
+    return trx.one(
+      `INSERT INTO transactions (id, profile_id, month_key, category_id, amount, note, date)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING *`,
+      [txnId, profileId, monthKey, categoryId, Number(amount), note ? String(note).trim() : '', txnDate]
+    );
+  });
+
+  return c.json(serializeTransaction(row), 201);
+});
+
+router.put('/:id', async (c) => {
+  const db = c.get('db');
+  const profileId = c.get('profileId');
+  const appTz = c.get('appTz');
+  const id = c.req.param('id');
+  const { categoryId, amount, note, date } = await readJsonBody(c);
+
+  const existing = await db.one(
+    'SELECT * FROM transactions WHERE id = $1 AND profile_id = $2',
+    [id, profileId]
+  );
+  if (!existing) throw notFound(`Transaction ${id} not found`);
+
+  if (amount !== undefined) {
+    if (amount === null || Number.isNaN(Number(amount))) throw badRequest('amount is invalid', 'amount');
+    if (Number(amount) < 0) throw badRequest('amount must not be negative', 'amount');
+  }
+
+  const updates = {};
+  if (amount !== undefined) updates.amount = Number(amount);
+  if (note !== undefined) updates.note = String(note).trim();
+  if (date !== undefined) {
+    const txnDate = parseDate(date, appTz);
+    updates.date = txnDate;
+    updates.month_key = monthKeyFromDate(txnDate, appTz);
+  }
+
+  const row = await db.transaction(async (trx) => {
+    if (categoryId !== undefined) {
+      const category = await trx.one(
+        'SELECT id FROM categories WHERE id = $1 AND profile_id = $2',
+        [categoryId, profileId]
+      );
       if (!category) throw badRequest(`Unknown category: ${categoryId}`, 'categoryId');
-
-      await materializeMonth(trx, req.profileId, monthKey);
-
-      const [inserted] = await trx('transactions')
-        .insert({
-          id: txnId,
-          profile_id: req.profileId,
-          month_key: monthKey,
-          category_id: categoryId,
-          amount: Number(amount),
-          note: note ? String(note).trim() : '',
-          date: txnDate,
-        })
-        .returning('*');
-
-      return inserted;
-    });
-
-    res.status(201).json(serializeTransaction(row));
-  })
-);
-
-router.put(
-  '/:id',
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const { categoryId, amount, note, date } = req.body || {};
-
-    // Scoped so a foreign id — one that exists but belongs to another
-    // profile — returns 404, not a mutation across profiles (design.md
-    // "Cross-profile write paths that composite FKs do not close").
-    const existing = await db('transactions').where({ id, profile_id: req.profileId }).first();
-    if (!existing) throw notFound(`Transaction ${id} not found`);
-
-    if (amount !== undefined) {
-      if (amount === null || Number.isNaN(Number(amount))) throw badRequest('amount is invalid', 'amount');
-      if (Number(amount) < 0) throw badRequest('amount must not be negative', 'amount');
+      updates.category_id = categoryId;
     }
 
-    const updates = {};
-    if (amount !== undefined) updates.amount = Number(amount);
-    if (note !== undefined) updates.note = String(note).trim();
-    if (date !== undefined) {
-      const txnDate = parseDate(date);
-      updates.date = txnDate;
-      updates.month_key = monthKeyFromDate(txnDate);
+    if (updates.month_key) {
+      await materializeMonth(trx, profileId, updates.month_key);
     }
 
-    const row = await db.transaction(async (trx) => {
-      if (categoryId !== undefined) {
-        const category = await trx('categories').where({ id: categoryId, profile_id: req.profileId }).first();
-        if (!category) throw badRequest(`Unknown category: ${categoryId}`, 'categoryId');
-        updates.category_id = categoryId;
-      }
+    const entries = Object.entries(updates);
+    if (!entries.length) return existing;
 
-      if (updates.month_key) {
-        await materializeMonth(trx, req.profileId, updates.month_key);
-      }
+    const setClauses = entries.map(([col], i) => `${col} = $${i + 1}`);
+    const params = [...entries.map(([, val]) => val), id, profileId];
+    return trx.one(
+      `UPDATE transactions
+       SET ${setClauses.join(', ')}
+       WHERE id = $${entries.length + 1} AND profile_id = $${entries.length + 2}
+       RETURNING *`,
+      params
+    );
+  });
 
-      const [updated] = await trx('transactions').where({ id, profile_id: req.profileId }).update(updates).returning('*');
-      return updated;
-    });
+  return c.json(serializeTransaction(row));
+});
 
-    res.json(serializeTransaction(row));
-  })
-);
-
-router.delete(
-  '/:id',
-  asyncHandler(async (req, res) => {
-    const { id } = req.params;
-    const deleted = await db('transactions').where({ id, profile_id: req.profileId }).delete();
-    if (!deleted) throw notFound(`Transaction ${id} not found`);
-    res.status(204).end();
-  })
-);
+router.delete('/:id', async (c) => {
+  const db = c.get('db');
+  const profileId = c.get('profileId');
+  const id = c.req.param('id');
+  const res = await db.query('DELETE FROM transactions WHERE id = $1 AND profile_id = $2', [id, profileId]);
+  if (!res.rowCount) throw notFound(`Transaction ${id} not found`);
+  return c.body(null, 204);
+});
 
 export default router;
